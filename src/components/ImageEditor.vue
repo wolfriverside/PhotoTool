@@ -1,11 +1,20 @@
 <script setup>
-import { ref, onMounted, watch } from 'vue';
+import { ref, onMounted, watch, onUnmounted, computed } from 'vue';
 import { resizeGif } from '../utils/gifHandler';
+import * as pdfjsLib from 'pdfjs-dist';
+import JSZip from 'jszip';
+
+// Configure pdfjs worker
+pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
+  'pdfjs-dist/build/pdf.worker.mjs',
+  import.meta.url
+).toString();
 
 const props = defineProps({
   imageSrc: {
-    type: String,
-    required: true
+    type: [String, Object], 
+    required: false,
+    default: null
   },
   originalMimeType: {
     type: String,
@@ -13,232 +22,419 @@ const props = defineProps({
   }
 });
 
-const emit = defineEmits(['reset']);
+const emit = defineEmits(['reset', 'open-uploader']);
 
 const imageElement = ref(null);
+const internalImageSrc = ref(null);
 const outputWidth = ref(0);
 const outputHeight = ref(0);
 const maintainAspectRatio = ref(true);
 let isInternalUpdate = false;
-const previewMode = ref('none');
 const isProcessing = ref(false);
+const targetSizeLimit = ref(0);
 
 const naturalWidth = ref(0);
 const naturalHeight = ref(0);
+const outputQuality = ref(0.95);
+const estimatedOutputSize = ref(0);
+const isEstimatingSize = ref(false);
+let estimateTimeout = null;
+
+const formattedEstimatedSize = computed(() => {
+    if (estimatedOutputSize.value === 0) return '尚未計算 (Uncalculated)';
+    const bytes = estimatedOutputSize.value;
+    const k = 1024;
+    const sizes = ['Bytes', 'KB', 'MB', 'GB', 'TB'];
+    if (bytes < k) return bytes + ' Bytes';
+    const i = Math.floor(Math.log(bytes) / Math.log(k));
+    return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
+});
+
+// For PDF preview edge cases
+const pdfDocument = ref(null);
+const isPdf = computed(() => props.originalMimeType === 'application/pdf');
+
+onMounted(async () => {
+    if (!props.imageSrc) return;
+    if (isPdf.value && typeof props.imageSrc === 'object') {
+        isProcessing.value = true;
+        try {
+            const arrayBuffer = await props.imageSrc.arrayBuffer();
+            pdfDocument.value = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
+            const page = await pdfDocument.value.getPage(1);
+            const viewport = page.getViewport({ scale: 1.5 });
+            const canvas = document.createElement('canvas');
+            const ctx = canvas.getContext('2d');
+            canvas.width = viewport.width;
+            canvas.height = viewport.height;
+            await page.render({ canvasContext: ctx, viewport }).promise;
+            internalImageSrc.value = canvas.toDataURL('image/png');
+        } catch (e) {
+            console.error(e);
+        } finally {
+            isProcessing.value = false;
+        }
+    } else {
+        internalImageSrc.value = typeof props.imageSrc === 'object' ? URL.createObjectURL(props.imageSrc) : props.imageSrc;
+    }
+});
+
+watch(() => props.imageSrc, async (newVal) => {
+    if (!newVal) {
+        if (typeof internalImageSrc.value === 'string' && internalImageSrc.value.startsWith('blob:')) {
+            URL.revokeObjectURL(internalImageSrc.value);
+        }
+        internalImageSrc.value = null;
+        outputWidth.value = 0;
+        outputHeight.value = 0;
+        naturalWidth.value = 0;
+        naturalHeight.value = 0;
+        estimatedOutputSize.value = 0;
+        return;
+    }
+    if (isPdf.value && typeof newVal === 'object') {
+        // Handled in App.vue mount
+    } else {
+        if (typeof internalImageSrc.value === 'string' && internalImageSrc.value.startsWith('blob:')) {
+            URL.revokeObjectURL(internalImageSrc.value);
+        }
+        internalImageSrc.value = typeof newVal === 'object' ? URL.createObjectURL(newVal) : newVal;
+    }
+});
+
+onUnmounted(() => {
+    if (pdfDocument.value) {
+        pdfDocument.value.destroy();
+    }
+});
 
 const onImageLoad = (e) => {
   naturalWidth.value = e.target.naturalWidth;
   naturalHeight.value = e.target.naturalHeight;
   
-  // Initialize outputs
-  outputWidth.value = naturalWidth.value;
-  outputHeight.value = naturalHeight.value;
+  if (outputWidth.value === 0 && outputHeight.value === 0) {
+      outputWidth.value = naturalWidth.value;
+      outputHeight.value = naturalHeight.value;
+      
+      if (targetSizeLimit.value > 0) {
+          setTimeout(autoFitToSize, 50);
+      } else {
+          updateEstimatedSize();
+      }
+  } else {
+      updateEstimatedSize();
+  }
 };
 
 const toggleAspectRatio = () => {
   maintainAspectRatio.value = !maintainAspectRatio.value;
 };
 
+const triggerEstimate = () => {
+    clearTimeout(estimateTimeout);
+    estimateTimeout = setTimeout(updateEstimatedSize, 300);
+};
+
 watch(outputWidth, (newW) => {
-  if (isInternalUpdate || !maintainAspectRatio.value || naturalWidth.value === 0) return;
+  if (isInternalUpdate || !maintainAspectRatio.value || naturalWidth.value === 0) {
+      if (!isInternalUpdate) triggerEstimate();
+      return;
+  }
   isInternalUpdate = true;
   const ratio = naturalWidth.value / naturalHeight.value;
-  outputHeight.value = Math.round(newW / ratio);
-  setTimeout(() => { isInternalUpdate = false; }, 0);
+  outputHeight.value = Math.max(1, Math.round(newW / ratio));
+  setTimeout(() => { isInternalUpdate = false; triggerEstimate(); }, 0);
 });
 
 watch(outputHeight, (newH) => {
-  if (isInternalUpdate || !maintainAspectRatio.value || naturalHeight.value === 0) return;
-  isInternalUpdate = true;
-  const ratio = naturalWidth.value / naturalHeight.value;
-  outputWidth.value = Math.round(newH * ratio);
-  setTimeout(() => { isInternalUpdate = false; }, 0);
-});
-
-const handleDownload = async () => {
-  if (isProcessing.value) return;
-
-  // ANIMATED GIF HANDLING
-  if (props.originalMimeType === 'image/gif') {
-      try {
-          isProcessing.value = true;
-          const response = await fetch(props.imageSrc);
-          const blob = await response.blob();
-          
-          const resizedGifBlob = await resizeGif(blob, parseInt(outputWidth.value), parseInt(outputHeight.value));
-          
-          const url = URL.createObjectURL(resizedGifBlob);
-          const link = document.createElement('a');
-          link.href = url;
-          link.download = 'edited-animation.gif'; 
-          link.click();
-          URL.revokeObjectURL(url);
-      } catch (error) {
-          console.error("GIF Processing Error:", error);
-          alert("Failed to process animated GIF.");
-      } finally {
-          isProcessing.value = false;
-      }
+  if (isInternalUpdate || !maintainAspectRatio.value || naturalHeight.value === 0) {
+      if (!isInternalUpdate) triggerEstimate();
       return;
   }
+  isInternalUpdate = true;
+  const ratio = naturalWidth.value / naturalHeight.value;
+  outputWidth.value = Math.max(1, Math.round(newH * ratio));
+  setTimeout(() => { isInternalUpdate = false; triggerEstimate(); }, 0);
+});
 
-  // STATIC IMAGE HANDLING
-  try {
-      const canvas = document.createElement('canvas');
-      canvas.width = parseInt(outputWidth.value);
-      canvas.height = parseInt(outputHeight.value);
-      const ctx = canvas.getContext('2d');
-      
-      // Use high quality scaling
-      ctx.imageSmoothingEnabled = true;
-      ctx.imageSmoothingQuality = 'high';
+// Discord display computation
+const discordDisplayBounds = computed(() => {
+    const w = outputWidth.value || 0;
+    const h = outputHeight.value || 0;
+    if (w === 0 || h === 0) return { width: 0, height: 0, originalW: w, originalH: h };
+    
+    let renderedW = w;
+    let renderedH = h;
+    
+    if (renderedW > 400) {
+        renderedW = 400;
+        renderedH = renderedW * (h / w);
+    }
+    
+    if (renderedH > 300) {
+        renderedH = 300;
+        renderedW = renderedH * (w / h);
+    }
+    
+    return { 
+        width: Math.round(renderedW), 
+        height: Math.round(renderedH),
+        originalW: w,
+        originalH: h
+    };
+});
 
-      // Draw image to canvas
-      // We need to use the actual image element or a new Image object.
-      // Since we have imageElement ref which is an <img>, we can use it.
-      if (!imageElement.value) throw new Error("Image not loaded");
-      
-      // We must draw the image stretching to the full canvas size
-      ctx.drawImage(imageElement.value, 0, 0, canvas.width, canvas.height);
+const estimateBlobSize = async (w, h, quality = outputQuality.value) => {
+    if (props.originalMimeType === 'image/gif') {
+        const fetchBlob = await fetch(props.imageSrc).then(r => r.blob());
+        const resized = await resizeGif(fetchBlob, w, h);
+        return resized.size;
+    } else {
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(imageElement.value, 0, 0, w, h);
+        let ext = props.originalMimeType ? props.originalMimeType : 'image/png';
+        const finalQuality = ext === 'image/jpeg' || ext === 'image/webp' ? quality : undefined;
+        return new Promise(resolve => {
+            canvas.toBlob(blob => resolve(blob ? blob.size : 0), ext, finalQuality);
+        });
+    }
+};
 
-      let mimeType = props.originalMimeType || 'image/png';
-      
-      const ext = mimeType.split('/')[1] || 'png';
-      const filename = `edited-image.${ext}`;
+const updateEstimatedSize = async () => {
+    if (!internalImageSrc.value || outputWidth.value <= 0) {
+        estimatedOutputSize.value = 0;
+        return;
+    }
+    isEstimatingSize.value = true;
+    try {
+        let size = await estimateBlobSize(outputWidth.value, outputHeight.value, outputQuality.value);
+        estimatedOutputSize.value = size;
+    } catch(e) {
+        console.error(e);
+    } finally {
+        isEstimatingSize.value = false;
+    }
+};
 
-      canvas.toBlob((blob) => {
-        if (!blob) {
-            alert("Canvas export failed");
-            return;
+const autoFitToSize = async () => {
+    if (!targetSizeLimit.value || targetSizeLimit.value == 0 || !internalImageSrc.value) {
+        if (naturalWidth.value > 0) {
+            isInternalUpdate = true;
+            outputWidth.value = naturalWidth.value;
+            outputHeight.value = naturalHeight.value;
+            setTimeout(() => { isInternalUpdate = false; triggerEstimate(); }, 0);
         }
-        const url = URL.createObjectURL(blob);
-        const link = document.createElement('a');
-        link.href = url;
-        link.download = filename; 
-        link.click();
-        URL.revokeObjectURL(url);
-      }, mimeType);
+        return;
+    }
+    isProcessing.value = true;
+    
+    try {
+        const limitBytes = targetSizeLimit.value * 1024 * 1024;
+        
+        if (props.originalMimeType === 'image/gif') {
+            let currentSize = await estimateBlobSize(naturalWidth.value, naturalHeight.value, 0.95);
+            let scaleFactor = Math.sqrt(limitBytes / currentSize) * 0.95;
+            if (scaleFactor > 3) scaleFactor = 3;
+            
+            let finalW = Math.max(1, Math.floor(naturalWidth.value * scaleFactor));
+            let finalH = Math.max(1, Math.floor(naturalHeight.value * scaleFactor));
+            
+            isInternalUpdate = true;
+            outputWidth.value = finalW;
+            outputHeight.value = finalH;
+            setTimeout(() => { isInternalUpdate = false; updateEstimatedSize(); }, 0);
+            
+        } else {
+            let low = 0.05;
+            let high = 8.0;
+            let bestScale = 1.0;
+            let finalQuality = 0.95;
+            
+            for (let i = 0; i < 9; i++) {
+                let mid = (low + high) / 2;
+                let testW = Math.max(1, Math.floor(naturalWidth.value * mid));
+                let testH = Math.max(1, Math.floor(naturalHeight.value * mid));
+                
+                if (testW > 8000 || testH > 8000) {
+                    high = mid;
+                    continue;
+                }
+                
+                let size = await estimateBlobSize(testW, testH, 0.95);
+                if (size <= limitBytes) {
+                    bestScale = mid;
+                    low = mid;
+                } else {
+                    high = mid;
+                }
+            }
+            
+            isInternalUpdate = true;
+            outputWidth.value = Math.max(1, Math.floor(naturalWidth.value * bestScale));
+            outputHeight.value = Math.max(1, Math.floor(naturalHeight.value * bestScale));
+            outputQuality.value = finalQuality;
+            setTimeout(() => { isInternalUpdate = false; updateEstimatedSize(); }, 0);
+        }
+    } catch (e) {
+        console.error("Auto Fit Error:", e);
+    } finally {
+        isProcessing.value = false;
+    }
+};
 
-  } catch (e) {
-      console.error("Resize Error:", e);
-      alert("Failed to resize image");
-  }
+const handleDownload = async () => {
+    if (isProcessing.value || !internalImageSrc.value) return;
+
+    if (props.originalMimeType === 'image/gif') {
+        try {
+            isProcessing.value = true;
+            const blob = await fetch(props.imageSrc).then(r => r.blob());
+            const resizedGifBlob = await resizeGif(blob, parseInt(outputWidth.value), parseInt(outputHeight.value));
+            
+            const url = URL.createObjectURL(resizedGifBlob);
+            const link = document.createElement('a');
+            link.href = url;
+            link.download = 'edited-animation.gif'; 
+            link.click();
+            URL.revokeObjectURL(url);
+        } catch (error) {
+            console.error("GIF Error:", error);
+            alert("Failed to process animated GIF.");
+        } finally {
+            isProcessing.value = false;
+        }
+        return;
+    }
+
+    try {
+        const canvas = document.createElement('canvas');
+        canvas.width = parseInt(outputWidth.value);
+        canvas.height = parseInt(outputHeight.value);
+        const ctx = canvas.getContext('2d');
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(imageElement.value, 0, 0, canvas.width, canvas.height);
+        
+        let ext = props.originalMimeType ? props.originalMimeType : 'image/png';
+        const finalExt = ext.split('/')[1] === 'jpeg' ? 'jpg' : ext.split('/')[1];
+        const quality = ext === 'image/jpeg' || ext === 'image/webp' ? outputQuality.value : undefined;
+        
+        canvas.toBlob((blob) => {
+            if (!blob) return;
+            const url = URL.createObjectURL(blob);
+            const link = document.createElement('a');
+            link.href = url;
+            link.download = `edited-image.${finalExt}`; 
+            link.click();
+            URL.revokeObjectURL(url);
+        }, ext, quality);
+    } catch (e) {
+        console.error("Resize Error:", e);
+    }
 };
 </script>
 
 <template>
   <div class="editor-container glass">
-    <div class="canvas-wrapper">
-      <!-- Main Preview: CSS based resizing -->
-      <!-- object-fit: fill ensures it stretches to the aspect-ratio box -->
-      <!-- We use a container or directly style the img -->
-      <!-- If we simply style the img with aspect-ratio, it will resize itself. -->
-      <!-- Max dimensions ensure it fits on screen. -->
+    <div class="canvas-wrapper" style="display: none;">
       <img 
+        v-if="internalImageSrc"
         ref="imageElement" 
-        :src="imageSrc" 
-        alt="Image to edit" 
+        :src="internalImageSrc" 
         @load="onImageLoad"
-        :style="{
-            aspectRatio: `${outputWidth} / ${outputHeight}`,
-            maxWidth: '100%',
-            maxHeight: '100%',
-            objectFit: 'fill'
-        }"
       />
-      
-      <!-- Processing Overlay -->
-      <div v-if="isProcessing" class="processing-overlay">
-          <div class="spinner"></div>
-          <p>Processing...</p>
-      </div>
+    </div>
+
+    <!-- Overlay Details -->
+    <div v-if="isProcessing || isEstimatingSize" class="processing-overlay">
+       <div class="spinner"></div>
+       <p>{{ isProcessing ? '精確計算及調整中 / Auto Scaling...' : '估算檔案大小中 / Estimating...' }}</p>
     </div>
 
     <div class="controls-panel">
-      <!-- Resize Output Row -->
-      <div class="resize-row">
-        <label>
-          Width (px):
-          <input type="number" v-model.number="outputWidth" min="1" />
-        </label>
+      <!-- Dimensions Row -->
+      <div class="control-row" v-if="internalImageSrc">
+        <div class="input-group">
+          <label class="input-hint">強制大小限制:</label>
+          <select v-model="targetSizeLimit" @change="autoFitToSize" class="format-select">
+            <option :value="0">不限制 (Free)</option>
+            <option :value="10">&le; 10 MB</option>
+            <option :value="50">&le; 50 MB</option>
+            <option :value="500">&le; 500 MB</option>
+          </select>
+        </div>
 
-        <!-- Aspect Ratio Lock Icon -->
-        <div 
-            class="link-icon" 
-            :class="{ 'active': maintainAspectRatio }"
-            @click="toggleAspectRatio"
-            title="Maintain Aspect Ratio"
-        >
+        <div class="input-group">
+          <label class="input-hint">Width (px)</label>
+          <input type="number" v-model.number="outputWidth" min="1" class="number-input" />
+        </div>
+
+        <div class="link-icon" :class="{ 'active': maintainAspectRatio }" @click="toggleAspectRatio" title="Maintain Aspect Ratio">
           <span v-if="maintainAspectRatio">🔗</span>
           <span v-else class="unlocked">🔓</span>
         </div>
 
-        <label>
-          Height (px):
-          <input type="number" v-model.number="outputHeight" min="1" />
-        </label>
+        <div class="input-group">
+          <label class="input-hint">Height (px)</label>
+          <input type="number" v-model.number="outputHeight" min="1" class="number-input" />
+        </div>
+      </div>
+      
+      <!-- Size Display -->
+      <div class="predict-row" v-if="internalImageSrc">
+          <div class="size-badge" :class="{'limit-ok': targetSizeLimit > 0 && estimatedOutputSize <= targetSizeLimit * 1024 * 1024}">
+             預計轉換後大小: {{ formattedEstimatedSize }}
+             <span v-if="targetSizeLimit > 0"> (限制 {{ targetSizeLimit }} MB)</span>
+          </div>
       </div>
 
       <!-- Actions Row -->
       <div class="actions-row">
-        <button class="secondary" @click="$emit('reset')">Cancel</button>
-        <button class="primary" @click="handleDownload">Download</button>
+        <button class="btn btn-secondary" @click="$emit('open-uploader')">重新選取檔案</button>
+        <button class="btn btn-secondary" @click="$emit('reset')" v-if="internalImageSrc">還原</button>
+        <button class="btn btn-primary" @click="handleDownload" :disabled="!internalImageSrc || isProcessing">
+            匯出並下載
+        </button>
       </div>
 
-      <div class="separator" style="width: 100%; height: 1px; margin: 1rem 0;"></div>
+      <template v-if="internalImageSrc">
+          <div class="separator"></div>
 
-      <!-- Social Media Preview Controls -->
-      <div class="preview-controls">
-        <span style="color: var(--text-secondary); align-self: center;">Preview:</span>
-        <button :class="{ active: previewMode === 'none' }" @click="previewMode = 'none'">None</button>
-        <button :class="{ active: previewMode === 'discord' }" @click="previewMode = 'discord'">Discord</button>
-        <button :class="{ active: previewMode === 'instagram' }" @click="previewMode = 'instagram'">Instagram</button>
-      </div>
+          <div class="dimension-feedback">
+              匯出尺寸: <strong>{{ discordDisplayBounds.originalW }}x{{ discordDisplayBounds.originalH }} px</strong> 
+              <span class="arrow">→</span> 
+              Discord 預覽顯示: <strong>{{ discordDisplayBounds.width }}x{{ discordDisplayBounds.height }} px</strong>
+          </div>
 
-      <!-- Preview Container -->
-      <div v-if="previewMode !== 'none'" class="preview-container fade-in">
-        
-        <!-- Discord Preview -->
-        <div v-if="previewMode === 'discord'" class="preview-box discord">
-          <div class="message-group">
-            <div class="avatar"></div>
-            <div class="message-content">
-              <div class="username-row">
-                  <span class="username">User</span>
-                  <span class="timestamp">Today at 12:00 PM</span>
-              </div>
-              <div class="image-attachment">
-                   <img 
-                    :src="imageSrc" 
-                    :style="{ 
-                      maxWidth: outputWidth + 'px', 
-                      aspectRatio: `${outputWidth}/${outputHeight}` 
-                    }" 
-                    class="preview-image" 
-                   />
+          <div class="preview-container fade-in">
+            <div class="preview-box discord">
+              <div class="message-group">
+                <div class="avatar"></div>
+                <div class="message-content">
+                  <div class="username-row">
+                      <span class="username">User</span>
+                      <span class="timestamp">Today at 12:00 PM</span>
+                  </div>
+                  <div class="image-attachment">
+                       <img 
+                        :src="internalImageSrc" 
+                        :style="{ 
+                          width: discordDisplayBounds.width + 'px',
+                          height: discordDisplayBounds.height + 'px'
+                        }" 
+                        class="preview-image" 
+                       />
+                  </div>
+                </div>
               </div>
             </div>
           </div>
-        </div>
-
-        <!-- Instagram Preview -->
-        <div v-if="previewMode === 'instagram'" class="preview-box instagram">
-          <div class="dm-group">
-              <div class="avatar"></div>
-              <div class="dm-bubble">
-                   <img 
-                    :src="imageSrc" 
-                    :style="{ 
-                      maxWidth: outputWidth + 'px', 
-                      aspectRatio: `${outputWidth}/${outputHeight}` 
-                    }" 
-                    class="preview-image" 
-                   />
-              </div>
-          </div>
-        </div>
-
-      </div>
+      </template>
     </div>
   </div>
 </template>
@@ -248,138 +444,30 @@ const handleDownload = async () => {
   display: flex;
   flex-direction: column;
   width: 100%;
-  max-width: 1000px;
-  overflow: hidden;
-  padding: 1.5rem;
-  gap: 1.5rem;
-}
-
-.canvas-wrapper {
-  height: 500px; /* Constrain height */
-  background: #000;
-  border-radius: 0.5rem;
-  overflow: hidden;
-  display: flex;
-  align-items: center;
-  justify-content: center;
+  max-width: 800px;
   position: relative;
-}
-
-/* Ensure image respects the wrapper but allows aspect ratio distortion */
-.canvas-wrapper img {
-  display: block;
-  /* max-width/height handled inline for dynamic aspect ratio */
-}
-
-.controls-panel {
-  display: flex;
-  flex-direction: column;
-  gap: 1rem;
-}
-
-.resize-row, .actions-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.5rem;
-  align-items: center;
-  justify-content: center;
-}
-
-button {
-  background: var(--bg-tertiary);
-  color: var(--text-primary);
-  border: 1px solid var(--border-color);
-  padding: 0.5rem 1rem;
-  border-radius: 0.5rem;
-  font-weight: 500;
-}
-
-button:hover {
-  background: var(--bg-secondary);
-  border-color: var(--accent-primary);
-}
-
-button.primary {
-  background: var(--accent-primary);
-  border-color: var(--accent-primary);
-}
-
-button.primary:hover {
-  background: #2563eb; /* Darker blue */
-}
-
-button.secondary {
-  background: transparent;
-  border-color: var(--text-secondary);
-}
-
-button.active {
-  background: var(--accent-primary);
-  border-color: var(--accent-primary);
-  color: white;
-}
-
-input[type="number"] {
-  background: var(--bg-primary);
-  border: 1px solid var(--border-color);
-  color: var(--text-primary);
-  padding: 0.5rem;
-  border-radius: 0.25rem;
-  width: 80px;
-}
-
-label {
-  display: flex;
-  align-items: center;
-  gap: 0.5rem;
-  color: var(--text-secondary);
-}
-
-.link-icon {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 2rem;
-  height: 2rem;
-  cursor: pointer;
-  border-radius: 0.25rem;
-  transition: all 0.2s ease;
-  font-size: 1.25rem;
-  user-select: none;
-}
-
-.link-icon:hover {
-  background: var(--bg-tertiary);
-}
-
-.link-icon.active {
-  color: var(--accent-primary);
-  background: rgba(59, 130, 246, 0.1);
-}
-
-.unlocked {
-  filter: grayscale(1);
-  opacity: 0.7;
+  overflow: hidden;
+  padding: 2rem;
+  gap: 1.5rem;
+  border-radius: 1rem;
 }
 
 .processing-overlay {
   position: absolute;
-  top: 0;
-  left: 0;
-  width: 100%;
-  height: 100%;
-  background: rgba(0, 0, 0, 0.7);
+  top: 0; left: 0; right: 0; bottom: 0;
+  background: rgba(15, 23, 42, 0.85);
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
   color: white;
   z-index: 10;
+  border-radius: 1rem;
+  font-weight: 500;
 }
 
 .spinner {
-  width: 40px;
-  height: 40px;
+  width: 40px; height: 40px;
   border: 4px solid rgba(255, 255, 255, 0.1);
   border-left-color: var(--accent-primary);
   border-radius: 50%;
@@ -387,13 +475,236 @@ label {
   margin-bottom: 1rem;
 }
 
-@keyframes spin {
-  to { transform: rotate(360deg); }
+@keyframes spin { to { transform: rotate(360deg); } }
+
+.controls-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 1.25rem;
 }
 
-/* Discord Style Re-affirmation if needed (mostly global but good to be safe) */
-.preview-box.discord .image-attachment img {
-    /* Ensure preview image also respects aspect ratio */
-    object-fit: fill; 
+.control-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1.5rem;
+  align-items: flex-end;
+  justify-content: center;
+  background: var(--bg-secondary);
+  padding: 1.25rem;
+  border-radius: 0.5rem;
+  border: 1px solid var(--border-color);
+}
+
+.input-group {
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+}
+
+.input-hint {
+    font-size: 0.85rem;
+    color: var(--text-secondary);
+    font-weight: 500;
+}
+
+.format-select {
+    padding: 0.6rem 1rem;
+    border-radius: 0.5rem;
+    background: var(--bg-primary);
+    color: var(--text-primary);
+    border: 1px solid var(--border-color);
+    font-size: 0.95rem;
+    outline: none;
+    cursor: pointer;
+}
+
+.number-input {
+  background: var(--bg-primary);
+  border: 1px solid var(--border-color);
+  color: var(--text-primary);
+  padding: 0.6rem 1rem;
+  border-radius: 0.5rem;
+  width: 100px;
+  font-size: 0.95rem;
+}
+
+.predict-row {
+    display: flex;
+    justify-content: center;
+}
+
+.size-badge {
+    background: rgba(59, 130, 246, 0.1);
+    color: var(--accent-primary);
+    border: 1px dashed var(--accent-primary);
+    padding: 0.6rem 1.2rem;
+    border-radius: 0.5rem;
+    font-size: 0.95rem;
+    font-weight: 600;
+}
+
+.limit-ok {
+    background: rgba(16, 185, 129, 0.1);
+    color: #10b981;
+    border-color: #10b981;
+}
+
+.actions-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1rem;
+  align-items: center;
+  justify-content: center;
+}
+
+.btn {
+    padding: 0.75rem 1.5rem;
+    border-radius: 0.5rem;
+    font-weight: 600;
+    cursor: pointer;
+    border: none;
+    transition: all 0.2s;
+    font-size: 0.95rem;
+}
+
+.btn:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+}
+
+.btn-secondary {
+    background: var(--bg-tertiary);
+    color: var(--text-primary);
+    border: 1px solid var(--border-color);
+}
+.btn-secondary:hover { background: var(--border-color); }
+
+.btn-primary {
+    background: var(--accent-primary);
+    color: white;
+}
+.btn-primary:hover:not(:disabled) { background: #2563eb; }
+
+.link-icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 2.5rem;
+  height: 2.5rem;
+  cursor: pointer;
+  border-radius: 0.5rem;
+  transition: all 0.2s ease;
+  font-size: 1.25rem;
+  user-select: none;
+  background: var(--bg-tertiary);
+  border: 1px solid var(--border-color);
+  margin-bottom: 2px;
+}
+
+.link-icon.active {
+  color: var(--accent-primary);
+  background: rgba(59, 130, 246, 0.15);
+  border-color: var(--accent-primary);
+}
+
+.unlocked {
+  filter: grayscale(1);
+  opacity: 0.6;
+}
+
+.separator {
+    width: 100%;
+    height: 1px;
+    background: var(--border-color);
+    margin: 0.5rem 0;
+}
+
+.dimension-feedback {
+    text-align: center;
+    background: rgba(88, 101, 242, 0.1);
+    color: var(--text-primary);
+    border: 1px solid rgba(88, 101, 242, 0.5);
+    padding: 0.75rem;
+    border-radius: 0.5rem;
+    font-size: 0.9rem;
+}
+
+.dimension-feedback strong {
+    color: #5865F2;
+}
+
+.dimension-feedback .arrow {
+    margin: 0 0.5rem;
+    color: var(--text-secondary);
+}
+
+/* Discord Preview Area */
+.preview-container {
+    display: flex;
+    justify-content: center;
+}
+
+.preview-box {
+    background: #313338;
+    border-radius: 0.5rem;
+    padding: 1rem;
+    width: 100%;
+    max-width: 500px;
+}
+
+.message-group {
+    display: flex;
+    gap: 1rem;
+}
+
+.avatar {
+    width: 40px;
+    height: 40px;
+    border-radius: 50%;
+    background: #5865F2;
+    flex-shrink: 0;
+}
+
+.message-content {
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+}
+
+.username-row {
+    display: flex;
+    align-items: baseline;
+    gap: 0.5rem;
+}
+
+.username {
+    color: white;
+    font-weight: 500;
+}
+
+.timestamp {
+    color: #949BA4;
+    font-size: 0.75rem;
+}
+
+.image-attachment {
+    margin-top: 0.25rem;
+    border-radius: 0.25rem;
+    overflow: hidden;
+    background: #2B2D31;
+}
+
+.preview-image {
+    display: block;
+    object-fit: cover;
+}
+
+.fade-in {
+    animation: fadeIn 0.3s ease-in;
+}
+
+@keyframes fadeIn {
+    from { opacity: 0; transform: translateY(10px); }
+    to { opacity: 1; transform: translateY(0); }
 }
 </style>

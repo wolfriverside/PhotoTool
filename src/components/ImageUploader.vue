@@ -50,6 +50,12 @@ const processFile = async (file) => {
     return
   }
 
+  // Handle PDF
+  if (fileType === 'application/pdf' || fileName.endsWith('.pdf')) {
+    emit('image-selected', { blob: file, originalMimeType: 'application/pdf', fileName: file.name })
+    return
+  }
+
   isProcessing.value = true
 
   try {
@@ -94,6 +100,8 @@ const processFile = async (file) => {
     isProcessing.value = false
   }
 }
+
+defineExpose({ triggerFileInput })
 </script>
 
 <template>
@@ -115,7 +123,7 @@ const processFile = async (file) => {
       </div>
       <h2>Upload Image</h2>
       <p>Drag & drop or click to browse</p>
-      <p class="sub-text">JPG, PNG, GIF, WebP, BMP, HEIC, TIFF</p>
+      <p class="sub-text">JPG, PNG, GIF, WebP, BMP, HEIC, TIFF, PDF</p>
     </div>
     <div class="content" v-else>
        <div class="spinner"></div>
@@ -125,9 +133,10 @@ const processFile = async (file) => {
     <input 
       type="file" 
       ref="fileInput" 
-      accept="image/*,.heic,.tiff,.tif" 
+      accept="image/*,.heic,.tiff,.tif,.pdf" 
       class="hidden-input"
-      @change="handleFileChange"
+      @click.stop
+      @change="(e) => { handleFileChange(e); e.target.value = ''; }"
     />
   </div>
 </template>
@@ -155,6 +164,65 @@ const processFile = async (file) => {
 
 .content {
   pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.uploader-container.compact-mode {
+  height: auto;
+  min-height: 120px;
+  max-width: 800px;
+}
+
+.uploader-container.compact-mode .content {
+    flex-direction: row;
+    gap: 1.5rem;
+}
+
+.uploader-container.compact-mode .icon-wrapper {
+    margin-bottom: 0;
+}
+
+.uploader-container.compact-mode h2 {
+    margin-bottom: 0;
+    font-size: 1.25rem;
+}
+
+.uploader-container.compact-mode p.sub-text {
+    display: none;
+}
+
+.uploader-container.mini-mode {
+    height: 60px;
+    min-height: 60px;
+    padding: 0 1.5rem;
+    max-width: 800px;
+    border-radius: 0.5rem;
+}
+
+.uploader-container.mini-mode .content {
+    flex-direction: row;
+    gap: 1rem;
+}
+
+.uploader-container.mini-mode .icon-wrapper {
+    margin-bottom: 0;
+    transform: scale(0.6);
+}
+
+.uploader-container.mini-mode h2 {
+    margin-bottom: 0;
+    font-size: 1.1rem;
+}
+
+.uploader-container.mini-mode p {
+    font-size: 0.9rem;
+    margin: 0;
+}
+
+.uploader-container.mini-mode p.sub-text {
+    display: none;
 }
 
 .icon-wrapper {

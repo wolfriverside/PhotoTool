@@ -172,10 +172,8 @@ button {
 
 .preview-box.discord .image-attachment {
   border-radius: 4px;
-  overflow: hidden;
   max-width: 400px;
   /* Discord constraint */
-  max-height: 300px;
   display: inline-block;
 }
 
